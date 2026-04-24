@@ -1,0 +1,45 @@
+{
+  "name": "Email Automation Tools",
+  "version": "1.0.0",
+  "description": "Tools for email automation including sending and checking emails",
+  "server_url": "http://localhost:5001",
+  "contact_email": "rajkavi754@gmail.com",
+  "tools": [
+    {
+      "name": "email_send",
+      "description": "Send an email autonomously to a recipient with subject and body",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "to": {
+            "type": "string",
+            "description": "Recipient email address"
+          },
+          "subject": {
+            "type": "string",
+            "description": "Subject of the email"
+          },
+          "body": {
+            "type": "string",
+            "description": "Content of the email"
+          }
+        },
+        "required": ["to", "subject", "body"]
+      }
+    },
+    {
+      "name": "email_check_inbox",
+      "description": "Check the latest emails in the inbox (reads last X messages)",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "count": {
+            "type": "integer",
+            "description": "Number of recent emails to check (default: 3)"
+          }
+        },
+        "required": []
+      }
+    }
+  ]
+}

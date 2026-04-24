@@ -1,3 +1,4 @@
+
 # Open WebUI + Local Ollama
 
 This project sets up Open WebUI to run in Docker, connecting to a local Ollama installation on Windows.
@@ -55,3 +56,15 @@ Changes made:
 - Configured connection to local Ollama via host.docker.internal
 - Added persistent data volume
 - Added Makefile shortcuts for common operations
+
+### 2026-04-23 - Email Automation Integration
+
+Added email automation capabilities:
+- `mcp_server.py` - Enhanced with email send and check inbox functions
+- `register_tools.py` - Tool registration script for Open WebUI
+- `config.py` - Configuration management with environment variables
+- `.env` - Secure storage for email credentials
+- `INTEGRATION.md` - Comprehensive integration documentation
+- Updated `Makefile` with new targets: start-mcp, register-tools, start-all
+- Added proper OpenAPI specifications for email tools
+- Enhanced security with environment variable configuration

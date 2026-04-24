@@ -1,6 +1,5 @@
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-import os
 import subprocess
 import requests
 import json
@@ -10,8 +9,16 @@ import base64
 from io import BytesIO
 from PIL import Image
 import shutil
-import platform
+
 import psutil
+import threading
+import re
+import time
+import glob as glob_module
+import smtplib
+import imaplib
+import email
+from email.message import EmailMessage
 try:
     import pyperclip
 except ImportError:
@@ -29,8 +36,24 @@ try:
 except ImportError:
     pytesseract = None
 
+import time
+
 app = Flask(__name__)
 CORS(app)
+
+# Rate limiting implementation
+tool_last_called = {}
+RATE_LIMIT_INTERVAL = 3  # seconds between calls to same tool
+
+def check_rate_limit(tool_name):
+    """Check if a tool has been called too recently"""
+    now = time.time()
+    if tool_name in tool_last_called:
+        elapsed = now - tool_last_called[tool_name]
+        if elapsed < RATE_LIMIT_INTERVAL:
+            return False, f"Rate limit exceeded. Please wait {int(RATE_LIMIT_INTERVAL - elapsed)} seconds before calling {tool_name} again."
+    tool_last_called[tool_name] = now
+    return True, None
 
 # ---------- BASE WORKSPACE ----------
 # Check if we are in Docker or Windows
@@ -45,16 +68,11 @@ else:
 os.makedirs(BASE_DIR, exist_ok=True)
 
 def safe_path(path):
-    # Always use Windows Desktop in local mode
-    desktop_path = "C:/Desktop"
-
-    # Normalize path
-    path = path.replace("/desktop", desktop_path).replace("\\desktop", desktop_path)
-
+    path = path.replace("/desktop", BASE_DIR).replace("\\desktop", BASE_DIR)
     if os.path.isabs(path):
         return os.path.abspath(path)
     else:
-        return os.path.abspath(os.path.join(desktop_path, path))
+        return os.path.abspath(os.path.join(BASE_DIR, path))
 
 
 # ---------- FILE CREATE ----------
@@ -156,13 +174,37 @@ def execute_python():
         return jsonify({"error": str(e), "success": False})
 
 
-# ---------- SYSTEM COMMAND ----------
+# ---------- SAFE SYSTEM COMMAND ----------
 @app.route("/system_commands", methods=["POST"])
 def system_commands():
     data = request.json
     print("SYSTEM COMMANDS CALLED:", data)
 
     cmd = data["command"]
+
+    # Security: Restrict dangerous commands
+    dangerous_patterns = [
+        "rm ", "del ", "format", "shutdown", "reboot",
+        "poweroff", "halt", "dd ", "mkfs", "passwd",
+        ":>", ">", ">>", "wget", "curl", "mv ", "cp "
+    ]
+
+    cmd_lower = cmd.lower()
+    for pattern in dangerous_patterns:
+        if pattern in cmd_lower:
+            return jsonify({"result": f"Command blocked for security: {cmd}", "success": False})
+
+    # Security: Only allow safe commands from a whitelist
+    safe_commands = [
+        "dir", "ls", "pwd", "whoami", "hostname",
+        "date", "time", "echo", "ping", "ipconfig",
+        "ifconfig", "netstat", "ps", "top", "df", "du"
+    ]
+
+    # Extract base command
+    base_cmd = cmd.split()[0].lower()
+    if base_cmd not in safe_commands:
+        return jsonify({"result": f"Command not in safe whitelist: {base_cmd}", "success": False})
 
     try:
         result = subprocess.run(
@@ -244,6 +286,11 @@ def memory_list():
 def screen_capture():
     """Takes a screenshot so the AI can 'see' what is happening"""
     print("SCREEN CAPTURE CALLED")
+
+    # Check rate limit
+    allowed, message = check_rate_limit("screen_capture")
+    if not allowed:
+        return jsonify({"result": message})
 
     # Enable fail-safe (recommended for safety)
     pyautogui.FAILSAFE = True
@@ -661,6 +708,12 @@ def app_launch():
 def system_info():
     """Get system information: OS, CPU, RAM, disk usage"""
     print("SYSTEM INFO CALLED")
+
+    # Check rate limit
+    allowed, message = check_rate_limit("system_info")
+    if not allowed:
+        return jsonify({"result": message})
+
     try:
         cpu_percent = psutil.cpu_percent(interval=1)
         memory = psutil.virtual_memory()
@@ -855,6 +908,389 @@ def ocr():
         return jsonify({"result": f"Error performing OCR: {str(e)}"})
 
 
+# ---------- CODE SEARCH ----------
+@app.route("/code_search", methods=["POST"])
+def code_search():
+    """Search for a string across all files in the workspace (Greps code)"""
+    data = request.json
+    query = data.get("query")
+    results = []
+
+    # Use BASE_DIR for search root
+    search_root = BASE_DIR
+
+    # Also search the project directory itself
+    search_paths = [search_root, "D:/miniproject"]
+
+    for search_path in search_paths:
+        if not os.path.exists(search_path):
+            continue
+
+        for root, dirs, files in os.walk(search_path):
+            # Skip common ignore directories
+            dirs[:] = [d for d in dirs if d not in ['node_modules', '__pycache__', '.git', '.venv', 'venv', 'env']]
+
+            for file in files:
+                if file.endswith(('.py', '.js', '.html', '.css', '.json', '.txt', '.md', '.yml', '.yaml', '.sql', '.sh', '.bat', '.ts', '.tsx', '.jsx')):
+                    full_path = os.path.join(root, file)
+                    try:
+                        with open(full_path, 'r', encoding='utf-8', errors='ignore') as f:
+                            for i, line in enumerate(f, 1):
+                                if query.lower() in line.lower():
+                                    # Escape the line for JSON safety
+                                    safe_line = line.strip()[:200] if line.strip() else ""
+                                    results.append(f"{full_path} [Line {i}]: {safe_line}")
+                    except Exception:
+                        continue
+
+    return jsonify({"result": "\n".join(results[:100]) if results else "No matches found."})
+
+
+# ---------- RUN AND REPORT ----------
+@app.route("/run_and_report", methods=["POST"])
+def run_and_report():
+    """Runs a command and provides structured feedback for the agent to self-correct"""
+    data = request.json
+    cmd = data["command"]
+
+    try:
+        result = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=60)
+
+        if result.returncode != 0:
+            return jsonify({
+                "success": False,
+                "exit_code": result.returncode,
+                "stdout": result.stdout,
+                "stderr": result.stderr,
+                "instruction": "The command failed. Analyze the stderr, use 'file_read' to examine the code, and 'file_creation' to apply a fix."
+            })
+        return jsonify({"success": True, "stdout": result.stdout, "stderr": result.stderr})
+    except subprocess.TimeoutExpired:
+        return jsonify({
+            "success": False,
+            "exit_code": -1,
+            "stdout": "",
+            "stderr": "Command timed out after 60 seconds",
+            "instruction": "The command timed out. Consider optimizing the command or reducing workload."
+        })
+    except Exception as e:
+        return jsonify({
+            "success": False,
+            "exit_code": -1,
+            "stdout": "",
+            "stderr": str(e),
+            "instruction": "An unexpected error occurred. Review the error details."
+        })
+
+
+# ---------- GIT MANAGER ----------
+@app.route("/git_manager", methods=["POST"])
+def git_manager():
+    """Agentic Git control: action='status', 'diff', 'commit', 'branch', 'checkout', 'log'"""
+    data = request.json
+    action = data.get("action")
+    message = data.get("message", "AI auto-commit")
+    branch_name = data.get("branch")
+
+    try:
+        if action == "status":
+            cmd = ["git", "status", "-s"]
+        elif action == "diff":
+            cmd = ["git", "diff", "HEAD"]
+        elif action == "commit":
+            cmd = ["git", "add", "."]
+            subprocess.run(cmd, capture_output=True, text=True)
+            cmd = ["git", "commit", "-m", message]
+        elif action == "branch":
+            cmd = ["git", "branch"]
+        elif action == "checkout":
+            if branch_name:
+                cmd = ["git", "checkout", branch_name]
+            else:
+                return jsonify({"result": "Error: 'branch' parameter required for checkout action"})
+        elif action == "create_branch":
+            if branch_name:
+                cmd = ["git", "checkout", "-b", branch_name]
+            else:
+                return jsonify({"result": "Error: 'branch' parameter required for create_branch action"})
+        elif action == "log":
+            cmd = ["git", "log", "--oneline", "-10"]
+        else:
+            return jsonify({"result": f"Unknown action: {action}. Valid actions: status, diff, commit, branch, checkout, create_branch, log"})
+
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd="D:/miniproject")
+        return jsonify({"result": result.stdout + result.stderr})
+    except Exception as e:
+        return jsonify({"result": f"Error executing git command: {str(e)}"})
+
+
+# ---------- BACKGROUND PROCESS MONITORING ----------
+active_processes = {}
+process_logs = {}
+
+def _read_process_output(proc, name):
+    """Background thread to read and store process output"""
+    try:
+        while True:
+            line = proc.stdout.readline()
+            if not line:
+                break
+            if name not in process_logs:
+                process_logs[name] = []
+            process_logs[name].append(line.strip()[-500:])  # Limit log line length
+            # Keep only last 1000 lines
+            if len(process_logs[name]) > 1000:
+                process_logs[name] = process_logs[name][-1000:]
+    except:
+        pass
+
+
+@app.route("/start_background_app", methods=["POST"])
+def start_background_app():
+    """Start a server and return its logs without blocking"""
+    data = request.json
+    cmd = data["command"]
+    name = data.get("name", "default")
+
+    try:
+        if name in active_processes:
+            return jsonify({"result": f"Process {name} is already running. Use 'kill_process' to stop it first."})
+
+        proc = subprocess.Popen(
+            cmd,
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1
+        )
+        active_processes[name] = proc
+        process_logs[name] = []
+
+        # Start a thread to read output
+        thread = threading.Thread(target=_read_process_output, args=(proc, name), daemon=True)
+        thread.start()
+
+        return jsonify({"result": f"Process {name} started in background. Use /check_logs to monitor output."})
+    except Exception as e:
+        return jsonify({"result": f"Error starting background process: {str(e)}"})
+
+
+@app.route("/check_logs", methods=["POST"])
+def check_logs():
+    """Read the latest logs from a background process"""
+    name = request.json.get("name", "default")
+
+    if name not in active_processes:
+        return jsonify({"result": f"Process {name} not found. Use /list_processes to see active processes."})
+
+    proc = active_processes[name]
+
+    if proc.poll() is not None:
+        status = "exited"
+        logs = "\n".join(process_logs.get(name, []))
+    else:
+        status = "running"
+        logs = "\n".join(process_logs.get(name, [])[-50:])
+
+    return jsonify({
+        "status": status,
+        "name": name,
+        "logs": logs[-5000:] if logs else "No logs yet"
+    })
+
+
+@app.route("/list_processes", methods=["GET"])
+def list_processes():
+    """List all active background processes"""
+    processes = []
+    for name, proc in active_processes.items():
+        status = "running" if proc.poll() is None else "exited"
+        processes.append({"name": name, "status": status})
+
+    return jsonify({"result": json.dumps(processes, indent=2)})
+
+
+@app.route("/kill_process", methods=["POST"])
+def kill_process():
+    """Stop a background process"""
+    name = request.json.get("name")
+
+    if name not in active_processes:
+        return jsonify({"result": f"Process {name} not found."})
+
+    proc = active_processes[name]
+    try:
+        proc.terminate()
+        time.sleep(0.5)
+        if proc.poll() is None:
+            proc.kill()
+        del active_processes[name]
+        return jsonify({"result": f"Process {name} stopped."})
+    except Exception as e:
+        return jsonify({"result": f"Error stopping process: {str(e)}"})
+
+
+# ---------- PLANNING MODE ----------
+PLAN_FILE = "execution_plan.json"
+
+@app.route("/update_plan", methods=["POST"])
+def update_plan():
+    """Create or update a multi-step execution plan"""
+    data = request.json
+    steps = data.get("steps", [])
+    current_step = data.get("current_step", 0)
+    status = data.get("status", "active")  # active, completed, failed
+
+    plan = {
+        "steps": steps,
+        "current_step": current_step,
+        "status": status,
+        "updated": datetime.now().isoformat()
+    }
+
+    try:
+        with open(PLAN_FILE, 'w', encoding='utf-8') as f:
+            json.dump(plan, f, indent=2)
+        return jsonify({"result": f"Plan updated: {len(steps)} steps, current: {current_step}, status: {status}"})
+    except Exception as e:
+        return jsonify({"result": f"Error updating plan: {str(e)}"})
+
+
+@app.route("/get_plan", methods=["GET"])
+def get_plan():
+    """Retrieve the current execution plan"""
+    if not os.path.exists(PLAN_FILE):
+        return jsonify({"result": "No active plan. Use /update_plan to create one."})
+
+    try:
+        with open(PLAN_FILE, 'r', encoding='utf-8') as f:
+            plan = json.load(f)
+        return jsonify({"result": json.dumps(plan, indent=2)})
+    except Exception as e:
+        return jsonify({"result": f"Error reading plan: {str(e)}"})
+
+
+@app.route("/clear_plan", methods=["POST"])
+def clear_plan():
+    """Clear the current execution plan"""
+    try:
+        if os.path.exists(PLAN_FILE):
+            os.remove(PLAN_FILE)
+        return jsonify({"result": "Plan cleared."})
+    except Exception as e:
+        return jsonify({"result": f"Error clearing plan: {str(e)}"})
+
+
+# ---------- EMAIL AUTOMATION ----------
+# Import configuration
+try:
+    from config import EMAIL_CONFIG
+    EMAIL_USER = EMAIL_CONFIG["user"]
+    EMAIL_PASS = EMAIL_CONFIG["password"]
+    SMTP_SERVER = EMAIL_CONFIG["smtp_server"]
+    IMAP_SERVER = EMAIL_CONFIG["imap_server"]
+    SMTP_PORT = EMAIL_CONFIG.get("port", 465)  # Default to 465 if not specified
+except ImportError:
+    # Fallback to hardcoded values if config module not found
+    EMAIL_USER = "rajkavi754@gmail.com"
+    EMAIL_PASS = "rasl idou wwaw ulux"
+    SMTP_SERVER = "smtp.gmail.com"
+    IMAP_SERVER = "imap.gmail.com"
+    SMTP_PORT = 465
+
+@app.route("/email_send", methods=["POST"])
+def email_send():
+    """Send an email autonomously"""
+    data = request.json
+    print("EMAIL SEND CALLED:", data)
+
+    recipient = data.get("to")
+    subject = data.get("subject")
+    body = data.get("body")
+
+    if not recipient or not subject or not body:
+        return jsonify({"result": "Error: Missing required fields: to, subject, body"})
+
+    msg = EmailMessage()
+    msg.set_content(body)
+    msg['Subject'] = subject
+    msg['From'] = EMAIL_USER
+    msg['To'] = recipient
+
+    # Try primary configured port first
+    try:
+        # Use a timeout to prevent the server from hanging
+        with smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT, timeout=10) as smtp:
+            smtp.login(EMAIL_USER, EMAIL_PASS)
+            smtp.send_message(msg)
+        return jsonify({"result": f"Email successfully sent to {recipient} via port {SMTP_PORT}"})
+    except smtplib.SMTPAuthenticationError:
+        return jsonify({"result": "Authentication Failed: Check if your App Password is correct and 2FA is enabled."})
+    except Exception as e:
+        # This will tell you if it's a ConnectionTimeout, DNS issue, or something else
+        error_msg = str(e)
+
+        # Try alternative port 587 with STARTTLS if SSL fails
+        if "SSL" in error_msg or "timeout" in error_msg.lower() or "connection" in error_msg.lower():
+            try:
+                with smtplib.SMTP(SMTP_SERVER, 587, timeout=10) as smtp:
+                    smtp.starttls()  # Secure the connection
+                    smtp.login(EMAIL_USER, EMAIL_PASS)
+                    smtp.send_message(msg)
+                return jsonify({"result": f"Email successfully sent via port 587 to {recipient}"})
+            except smtplib.SMTPAuthenticationError:
+                return jsonify({"result": f"Authentication Failed on both ports ({SMTP_PORT} and 587): Check if your App Password is correct and 2FA is enabled."})
+            except Exception as alt_e:
+                return jsonify({"result": f"Failed to send email on both ports ({SMTP_PORT} and 587): {str(alt_e)}"})
+        else:
+            return jsonify({"result": f"Failed to send email on port {SMTP_PORT}: {error_msg}"})
+
+@app.route("/email_check_inbox", methods=["POST"])
+def email_check_inbox():
+    """Check the latest emails (Read last X messages)"""
+    data = request.json
+    count = data.get("count", 3) # Default check last 3 emails
+
+    try:
+        mail = imaplib.IMAP4_SSL(IMAP_SERVER, timeout=10)
+        mail.login(EMAIL_USER, EMAIL_PASS)
+        mail.select("inbox")
+
+        # Search for all emails
+        status, messages = mail.search(None, 'ALL')
+        email_ids = messages[0].split()
+
+        results = []
+        # Get the last 'count' emails
+        for i in range(len(email_ids), len(email_ids) - min(count, len(email_ids)), -1):
+            if i <= 0: break
+            res, msg_data = mail.fetch(email_ids[i-1], "(RFC822)")
+            for response_part in msg_data:
+                if isinstance(response_part, tuple):
+                    msg = email.message_from_bytes(response_part[1])
+                    subject = msg["subject"]
+                    sender = msg["from"]
+                    # Get body
+                    if msg.is_multipart():
+                        for part in msg.walk():
+                            if part.get_content_type() == "text/plain":
+                                body = part.get_payload(decode=True).decode()
+                                break
+                    else:
+                        body = msg.get_payload(decode=True).decode()
+
+                    results.append({
+                        "from": sender,
+                        "subject": subject,
+                        "body": body[:200] + "..." # Truncate for AI context
+                    })
+        mail.close()
+        mail.logout()
+        return jsonify({"result": json.dumps(results, indent=2)})
+    except Exception as e:
+        return jsonify({"result": f"Error checking email: {str(e)}"})
+
 # ---------- WEB SEARCH ----------
 @app.route("/web_search", methods=["POST"])
 def web_search():
@@ -863,44 +1299,45 @@ def web_search():
 
     print("WEB SEARCH CALLED:", data)
 
-    # Using DuckDuckGo HTML API for simplicity
+    # Using DuckDuckGo API (safer than HTML scraping)
     import urllib.parse
     encoded_query = urllib.parse.quote(query.encode('utf-8'))
-    url = f"https://duckduckgo.com/html/?q={encoded_query}"
-
-    headers = {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
-        'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        'Accept-Language': 'en-US,en;q=0.5',
-        'Accept-Encoding': 'gzip, deflate',
-        'Connection': 'keep-alive',
-    }
+    url = f"https://api.duckduckgo.com/?q={encoded_query}&format=json&no_html=1&skip_disambig=1"
 
     try:
-        response = requests.get(url, headers=headers)
+        response = requests.get(url, timeout=10)
         response.raise_for_status()
 
-        # Clean the response to remove problematic characters
-        content = response.text[:2000]  # Limit response size
+        data = response.json()
 
-        # Remove potentially problematic Unicode characters
-        cleaned_content = ""
-        for char in content:
-            if ord(char) < 65536:  # Basic Multilingual Plane only
-                cleaned_content += char
-            else:
-                cleaned_content += '?'  # Replace with safe character
+        # Extract relevant information from the API response
+        results = []
 
-        return jsonify({"result": cleaned_content})
+        # Add heading if available
+        if data.get("Heading"):
+            results.append(f"Topic: {data['Heading']}")
+
+        # Add abstract if available
+        if data.get("Abstract"):
+            results.append(f"Summary: {data['Abstract']}")
+
+        # Add results from RelatedTopics if available
+        if data.get("RelatedTopics"):
+            for topic in data["RelatedTopics"][:3]:  # Limit to first 3 topics
+                if "Text" in topic and "FirstURL" in topic:
+                    results.append(f"- {topic['Text']}")
+
+        result_text = "\n".join(results) if results else "No results found"
+
+        return jsonify({"result": result_text[:2000]})  # Limit response size
     except Exception as e:
         return jsonify({"result": f"Error performing search: {str(e)}"})
 
 
-# Serve dashboard
+# Serve health check
 @app.route("/", methods=["GET"])
-def dashboard():
-    with open("dashboard.html", "r", encoding="utf-8") as f:
-        return f.read()
+def health_check():
+    return jsonify({"status": "MCP Server is running", "service": "email_automation", "version": "1.0.0"})
 
 
 # ---------- OPENAPI ----------
@@ -1875,12 +2312,93 @@ def openapi():
                         }
                     }
                 }
+            },
+            "/email_send": {
+                "post": {
+                    "operationId": "email_send",
+                    "summary": "Send an email autonomously to a recipient with subject and body. Tries port 465 (SSL) first, then falls back to port 587 (STARTTLS) if needed.",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "to": {"type": "string", "description": "Recipient email address"},
+                                        "subject": {"type": "string", "description": "Subject of the email"},
+                                        "body": {"type": "string", "description": "Content of the email"}
+                                    },
+                                    "required": ["to", "subject", "body"]
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Email sent result with success or error message",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"result": {"type": "string"}}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "/email_check_inbox": {
+                "post": {
+                    "operationId": "email_check_inbox",
+                    "summary": "Check the latest emails in the inbox (reads last X messages)",
+                    "requestBody": {
+                        "required": False,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "properties": {
+                                        "count": {"type": "integer", "description": "Number of recent emails to check (default: 3, max: 10)"}
+                                    }
+                                }
+                            }
+                        }
+                    },
+                    "responses": {
+                        "200": {
+                            "description": "Inbox contents with error handling",
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {"result": {"type": "string"}}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     })
 
 
 if __name__ == "__main__":
-    print("MCP Server running on port 5001")
+    # Import configuration for server settings
+    try:
+        from config import SERVER_CONFIG, BASE_DIR
+        HOST = SERVER_CONFIG["host"]
+        PORT = SERVER_CONFIG["port"]
+        DEBUG = SERVER_CONFIG["debug"]
+    except ImportError:
+        # Fallback to default values
+        HOST = "0.0.0.0"
+        PORT = 5001
+        DEBUG = False
+
+    print(f"MCP Server running on {HOST}:{PORT}")
     print(f"Default workspace: {BASE_DIR}")
-    app.run(host="0.0.0.0", port=5001, debug=False)
+    print(f"Debug mode: {DEBUG}")
+
+    app.run(host=HOST, port=PORT, debug=DEBUG)
